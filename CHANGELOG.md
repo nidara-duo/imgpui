@@ -3,6 +3,13 @@
 Notable changes to imgpui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3]
+
+### Added
+
+- Windows application icon (`app-icon.ico` across 16–256 px) and `VERSIONINFO` resource embedded into `imgpui.exe` via `embed-resource`, so Explorer, shortcuts, taskbar, and GPUI windows display the app icon.
+- Vector banner logo (`assets/imgpui-logo.svg`) and `512×512` app icon (`assets/imgpui-icon.png`) added to the repository and `README.md`.
+
 ## [0.1.2]
 
 ### Fixed

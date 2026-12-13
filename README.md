@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/imgpui-logo.svg" alt="imgpui" width="480" />
+</p>
+
 # imgpui
 
 A minimalist, GPU-accelerated desktop image viewer written in Rust with **GPUI** and **gpui-component**.

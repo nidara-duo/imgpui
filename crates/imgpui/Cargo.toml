@@ -33,6 +33,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
 ] }
 
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
