@@ -27,6 +27,11 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }

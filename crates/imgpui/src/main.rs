@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 //! Desktop binary entrypoint for `imgpui` (`REQ-WIN-001`, `REQ-ARCH-014`, `REQ-I18N-001`).
 
 rust_i18n::i18n!("../../locales", fallback = "en");
@@ -5,6 +6,8 @@ rust_i18n::i18n!("../../locales", fallback = "en");
 mod actions;
 mod app;
 mod canvas;
+#[cfg(windows)]
+mod console;
 mod i18n;
 mod window;
 
@@ -37,7 +40,16 @@ fn init_logging() {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `--help`, `-V` and usage errors must reach the terminal that invoked us even
+            // though Windows runs this binary without a console of its own (`REQ-WIN-001`).
+            #[cfg(windows)]
+            console::attach_parent_console();
+            error.exit();
+        }
+    };
     init_logging();
 
     // Unconditional English base locale in v1 (`REQ-I18N-001`).

@@ -3,6 +3,13 @@
 Notable changes to imgpui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2]
+
+### Fixed
+
+- Windows builds are linked as `WINDOWS` subsystem executables, so opening `imgpui` from Explorer, the Start menu, or a Scoop shortcut no longer flashes an empty console window.
+- `--help`, `-V`, and usage errors still reach the terminal that invoked the binary: those paths re-attach to the parent console, while a normal GUI launch stays detached and redirected output (`> file.txt`, pipes) is left untouched (`REQ-WIN-001`).
+
 ## [0.1.1]
 
 ### Fixed
