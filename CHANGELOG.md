@@ -3,6 +3,13 @@
 Notable changes to imgpui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1]
+
+### Fixed
+
+- Enable `async-std` feature for Linux `rfd` `xdg-portal` backend so Linux builds succeed.
+- Gate the automated `Release` workflow on the full cross-platform `CI` workflow (`workflow_call`) so releases cannot run without passing CI.
+
 ## [0.1.0]
 
 Initial release of `imgpui` — a minimalist, GPU-accelerated desktop image viewer written in Rust with GPUI.

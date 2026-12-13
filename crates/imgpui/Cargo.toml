@@ -29,7 +29,7 @@ tracing-subscriber.workspace = true
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rfd = { version = "0.15", default-features = false }

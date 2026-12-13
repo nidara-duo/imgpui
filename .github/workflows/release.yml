@@ -83,8 +83,12 @@ jobs:
           path: ${{ runner.temp }}/notes.md
           if-no-files-found: error
 
-  build:
+  ci:
     needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [prepare, ci]
     strategy:
       fail-fast: false
       matrix:
