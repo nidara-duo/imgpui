@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag version and extract release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - << 'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          tag = os.environ["RELEASE_TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+
+          crate_manifest = pathlib.Path("crates/imgpui/Cargo.toml")
+          if not crate_manifest.is_file():
+              sys.exit(f"Cannot find {crate_manifest}")
+
+          with crate_manifest.open("rb") as f:
+              crate_data = tomllib.load(f)
+
+          pkg_ver = crate_data.get("package", {}).get("version")
+          if isinstance(pkg_ver, dict) and pkg_ver.get("workspace") is True:
+              root_manifest = pathlib.Path("Cargo.toml")
+              with root_manifest.open("rb") as f:
+                  root_data = tomllib.load(f)
+              declared = root_data.get("workspace", {}).get("package", {}).get("version")
+          else:
+              declared = pkg_ver
+
+          if not isinstance(declared, str) or declared != version:
+              sys.exit(f"Tag is {tag} (version {version}), but {crate_manifest} resolves to {declared!r}")
+
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          if not changelog_path.is_file():
+              sys.exit("CHANGELOG.md not found")
+
+          lines = changelog_path.read_text(encoding="utf-8").splitlines()
+          header = f"## [{version}]"
+          start = None
+          for idx, line in enumerate(lines):
+              if line.strip() == header:
+                  start = idx
+                  break
+
+          if start is None:
+              sys.exit(f"CHANGELOG.md has no '{header}' section, refusing to publish an empty body")
+
+          section = []
+          for line in lines[start + 1 :]:
+              if re.match(r"^## \[", line):
+                  break
+              section.append(line)
+
+          body = "\n".join(section).strip()
+          if not body:
+              sys.exit(f"Section '{header}' in CHANGELOG.md is empty")
+
+          notes_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "notes.md"
+          notes_path.write_text(body + "\n", encoding="utf-8")
+          print(f"Release notes: {len(body)} chars from '{header}'")
+          PY
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: tar.gz
+            bin: imgpui
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: imgpui
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: imgpui
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            bin: imgpui.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release -p imgpui --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="imgpui-${{ matrix.target }}.${{ matrix.ext }}"
+          bin_dir="target/${{ matrix.target }}/release"
+          bin_path="${bin_dir}/${{ matrix.bin }}"
+          if [[ ! -f "$bin_path" ]]; then
+            echo "Build artifact not found: $bin_path" >&2
+            exit 1
+          fi
+          tar -czf "$archive" -C "$bin_dir" "${{ matrix.bin }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "${archive}.sha256"
+          else
+            shasum -a 256 "$archive" > "${archive}.sha256"
+          fi
+          echo "Packaged: $archive"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "imgpui-${{ matrix.target }}.${{ matrix.ext }}"
+          $src = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if (-not (Test-Path $src)) {
+            Write-Error "Build artifact not found: $src"
+            exit 1
+          }
+          Compress-Archive -Path $src -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$archive.sha256" -Value "$hash  $archive"
+          Write-Output "Packaged: $archive"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: imgpui-${{ matrix.target }}
+          path: |
+            imgpui-${{ matrix.target }}.${{ matrix.ext }}
+            imgpui-${{ matrix.target }}.${{ matrix.ext }}.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: imgpui-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ runner.temp }}/notes/notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/imgpui-*.tar.gz
+            dist/imgpui-*.tar.gz.sha256
+            dist/imgpui-*.zip
+            dist/imgpui-*.zip.sha256

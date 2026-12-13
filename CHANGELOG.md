@@ -1,0 +1,16 @@
+# Changelog
+
+Notable changes to imgpui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0]
+
+Initial release of `imgpui` — a minimalist, GPU-accelerated desktop image viewer written in Rust with GPUI.
+
+### Added
+
+- Hardware-accelerated image viewer shell built on GPUI and `gpui-component` for Windows, Linux, and macOS.
+- Pure-Rust decoding for PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, TGA, PNM, QOI, HDR, EXR, JPEG XL, and SVG/SVGZ with EXIF orientation normalization.
+- Adaptive Tier-1 underlay and zoomed visible-patch rendering with smooth bilinear / nearest-neighbor resampling, rotation, mirror, flip, pan, and cursor-anchored zoom.
+- Folder scanning with natural sorting, keyboard/mouse/touchpad navigation, neighbor preloading, LRU cache, and native file open dialog.
+- Cross-platform automated GitHub Releases for Linux (`x86_64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`).

@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/imgpui-core",
+    "crates/imgpui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/nidara-duo/imgpui"
+authors = ["imgpui contributors"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Core headless utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+directories = "6"
+alphanumeric-sort = "1.5"
+unicode-normalization = "0.1"
+infer = "0.19"
+semver = "1"
+flate2 = "1"
+notify = "8"
+notify-debouncer-mini = "0.7"
+trash = "5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+
+# Pure-Rust image codecs & scaling
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+    "tga",
+    "pnm",
+    "qoi",
+    "hdr",
+    "exr",
+] }
+resvg = "0.45"
+jxl-oxide = "0.12"
+fast_image_resize = "5"
+kamadak-exif = "0.6"
+
+# GUI & CLI (used exclusively by crates/imgpui)
+gpui-kit = "0.13.0"
+clap = { version = "4", features = ["derive"] }
+rust-i18n = "3"
+
+# Dev / test dependencies
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

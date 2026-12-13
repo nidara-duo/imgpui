@@ -1,0 +1,42 @@
+[package]
+name = "imgpui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["online-update-check"]
+online-update-check = ["dep:semver"]
+# Enabled after SPIKE-01 confirms pure-Rust rav1d + avif-parse without nasm.
+avif = []
+
+[dependencies]
+alphanumeric-sort.workspace = true
+directories.workspace = true
+fast_image_resize.workspace = true
+flate2.workspace = true
+image.workspace = true
+infer.workspace = true
+jxl-oxide.workspace = true
+kamadak-exif.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+parking_lot.workspace = true
+resvg.workspace = true
+rustls.workspace = true
+semver = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+trash.workspace = true
+unicode-normalization.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
