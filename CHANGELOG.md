@@ -3,6 +3,15 @@
 Notable changes to imgpui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4]
+
+### Fixed
+
+- Sync viewport bounds inside `canvas::prepaint` and re-notify after async Windows fullscreen toggle so fullscreen, maximize, and resize immediately re-center and scale the image without requiring an Alt-Tab.
+- Invalidate stale zoomed `ActivePatch` textures on zoom, clip canvas drawing via GPUI `ContentMask` to avoid integer UV quantization artifacts, prevent small magnified crops (`<= 512×512`) from bleeding out of the unpadded shared D3D11 atlas, and normalize pixel-based touchpad scroll zoom deltas.
+- Load and cache system fonts for SVG/SVGZ decoding with CSS generic/alias font resolution (`system-ui`, `-apple-system`, `ui-sans-serif`, `ui-serif`, `ui-monospace`) so SVG `<text>` and `<tspan>` elements render properly.
+- Upload and transform all frames of animated GIF, WebP, and APNG images (`ImageContent::DisplayOwnedAnimated`), drive frame playback with `AnimationController`, and wire up animation keyboard shortcuts (`P`, `N`, `[`, `]`, `\`).
+
 ## [0.1.3]
 
 ### Added

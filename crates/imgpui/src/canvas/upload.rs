@@ -12,10 +12,14 @@ use imgpui_core::decode::{
 };
 use imgpui_core::error::DecodeError;
 use imgpui_core::viewport::{
-    ResampleFilter, SourcePatchRect, ViewTransform, apply_4bpp_transform,
+    ResampleFilter, SourcePatchRect, ViewTransform, apply_4bpp_transform, cap_dimensions,
     crop_resize_bgra8_to_bgra8, crop_resize_static_to_bgra8, fit_within_box,
     inverse_transform_patch_rect, resize_rgba_frame,
 };
+
+/// Minimum texture side length that makes `gpui-pre-d3d11`'s `DirectXAtlas` allocate a
+/// dedicated texture instead of packing into an unpadded shared atlas (`DEDICATED_TEXTURE_THRESHOLD = 512`).
+const DEDICATED_GPU_TEXTURE_MIN_DIM: u32 = 513;
 
 /// Swaps `[R, G, B, A]` <-> `[B, G, R, A]` in place with zero heap allocation.
 pub fn rgba8_to_bgra8_in_place(pixels: &mut [u8]) {
@@ -131,6 +135,50 @@ pub fn into_display_ready(
         return Ok((decoded, render, byte_len));
     }
 
+    if matches!(&decoded.content, ImageContent::Animated(_)) {
+        let placeholder = ImageContent::DisplayOwned {
+            width: decoded.base_size.0,
+            height: decoded.base_size.1,
+        };
+        let ImageContent::Animated(anim) = std::mem::replace(&mut decoded.content, placeholder)
+        else {
+            unreachable!("checked Animated above");
+        };
+        if anim.frames.is_empty() {
+            return Err(DecodeError::UnsupportedFormat);
+        }
+
+        let mut frame_delays = Vec::with_capacity(anim.frames.len());
+        let mut render_frames = Vec::with_capacity(anim.frames.len());
+        let mut total_bytes = 0usize;
+
+        for frame in anim.frames {
+            frame_delays.push(frame.delay);
+            let tier1_dims = fit_within_box(frame.image.width, frame.image.height, eff_w, eff_h);
+            let capped = if tier1_dims != (frame.image.width, frame.image.height) {
+                resize_rgba_frame(&frame.image, tier1_dims, ResampleFilter::Lanczos3)?
+            } else {
+                frame.image
+            };
+            let mut pixels = Arc::try_unwrap(capped.pixels).unwrap_or_else(|arc| (*arc).clone());
+            rgba8_to_bgra8_in_place(&mut pixels);
+            total_bytes = total_bytes.saturating_add(pixels.len());
+            let img = RgbaImage::from_raw(capped.width, capped.height, pixels).ok_or_else(|| {
+                DecodeError::Corrupt {
+                    detail: "invalid BGRA buffer dimensions for RenderImage".to_string(),
+                }
+            })?;
+            render_frames.push(ImageFrame::new(img));
+        }
+
+        decoded.content = ImageContent::DisplayOwnedAnimated {
+            canvas_size: anim.canvas_size,
+            frame_delays,
+            loop_count: anim.loop_count,
+        };
+        return Ok((decoded, Arc::new(RenderImage::new(render_frames)), total_bytes));
+    }
+
     match &decoded.content {
         ImageContent::Static(frame) => {
             let tier1_dims = fit_within_box(frame.width, frame.height, eff_w, eff_h);
@@ -140,27 +188,10 @@ pub fn into_display_ready(
                 build_render_image_from_bgra(tier1_dims.0, tier1_dims.1, bgra)?;
             Ok((decoded, render, byte_len))
         }
-        ImageContent::Animated(anim) => {
-            let first = anim
-                .frames
-                .first()
-                .map(|f| &f.image)
-                .ok_or(DecodeError::UnsupportedFormat)?;
-            let tier1_dims = fit_within_box(first.width, first.height, eff_w, eff_h);
-            let capped = if tier1_dims != (first.width, first.height) {
-                resize_rgba_frame(first, tier1_dims, ResampleFilter::Lanczos3)?
-            } else {
-                first.clone()
-            };
-            let mut pixels = Arc::try_unwrap(capped.pixels).unwrap_or_else(|arc| (*arc).clone());
-            rgba8_to_bgra8_in_place(&mut pixels);
-            let (render, byte_len) =
-                build_render_image_from_bgra(capped.width, capped.height, pixels)?;
-            Ok((decoded, render, byte_len))
-        }
-        ImageContent::DisplayOwned { .. } | ImageContent::StreamingAnimated(_) => {
-            Err(DecodeError::UnsupportedFormat)
-        }
+        ImageContent::Animated(_)
+        | ImageContent::DisplayOwned { .. }
+        | ImageContent::DisplayOwnedAnimated { .. }
+        | ImageContent::StreamingAnimated(_) => Err(DecodeError::UnsupportedFormat),
     }
 }
 
@@ -178,16 +209,34 @@ pub fn build_visible_patch_render_image(
     let base_crop = inverse_transform_patch_rect(source_patch, decoded.base_size, transform);
 
     // When magnifying with smooth GPU bilinear (`filter != Nearest`) and output exceeds crop size,
-    // upload the 1:1 source crop directly (`<= viewport_phys`, bounded by `max_gpu_dim`) so GPU
-    // bilinear scales without allocating a huge CPU intermediate buffer.
+    // upload the 1:1 source crop directly when it already gets a dedicated texture (or the viewport
+    // itself is small) so GPU bilinear scales without allocating a huge CPU buffer. If a small
+    // `<= 512×512` crop would be packed into GPUI's unpadded shared atlas, scale it up to at least
+    // `DEDICATED_GPU_TEXTURE_MIN_DIM` so linear sampling cannot bleed neighboring tiles.
     let (logical_target_w, logical_target_h) = if filter != ResampleFilter::Nearest
         && patch_output_px.0 > source_patch.width
         && patch_output_px.1 > source_patch.height
     {
-        (
-            source_patch.width.min(max_gpu_dim).max(1),
-            source_patch.height.min(max_gpu_dim).max(1),
-        )
+        let viewport_needs_dedicated = patch_output_px.0 >= DEDICATED_GPU_TEXTURE_MIN_DIM
+            || patch_output_px.1 >= DEDICATED_GPU_TEXTURE_MIN_DIM;
+        let crop_is_dedicated = source_patch.width >= DEDICATED_GPU_TEXTURE_MIN_DIM
+            || source_patch.height >= DEDICATED_GPU_TEXTURE_MIN_DIM;
+        if !viewport_needs_dedicated || crop_is_dedicated {
+            (
+                source_patch.width.min(max_gpu_dim).max(1),
+                source_patch.height.min(max_gpu_dim).max(1),
+            )
+        } else {
+            let sw = f64::from(source_patch.width.max(1));
+            let sh = f64::from(source_patch.height.max(1));
+            let fit_scale = (f64::from(patch_output_px.0.max(1)) / sw)
+                .min(f64::from(patch_output_px.1.max(1)) / sh);
+            let min_dedicated_scale = f64::from(DEDICATED_GPU_TEXTURE_MIN_DIM) / sw.max(sh);
+            let scale = fit_scale.max(min_dedicated_scale);
+            let target_w = (sw * scale).round().max(1.0) as u32;
+            let target_h = (sh * scale).round().max(1.0) as u32;
+            cap_dimensions(target_w, target_h, max_gpu_dim)
+        }
     } else {
         (
             patch_output_px.0.min(max_gpu_dim).max(1),
@@ -213,7 +262,9 @@ pub fn build_visible_patch_render_image(
             crop_resize_bgra8_to_bgra8(bytes, rw, rh, Some(base_crop), (pre_w, pre_h), filter)
                 .ok()?
         }
-        ImageContent::Animated(_) | ImageContent::StreamingAnimated(_) => return None,
+        ImageContent::Animated(_)
+        | ImageContent::DisplayOwnedAnimated { .. }
+        | ImageContent::StreamingAnimated(_) => return None,
     };
 
     let (final_w, final_h, final_bgra) = if transform.is_identity() {
@@ -241,13 +292,21 @@ pub fn transform_render_image(
     if transform.is_identity() {
         return Some(Arc::clone(base));
     }
-    let bytes = base.as_bytes(0)?;
-    let size = base.size(0);
-    let w = u32::try_from(size.width.0).ok()?;
-    let h = u32::try_from(size.height.0).ok()?;
-    let (out_w, out_h, out_bgra) = apply_4bpp_transform(bytes, w, h, transform)?;
-    let img = RgbaImage::from_raw(out_w, out_h, out_bgra)?;
-    Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
+    let frame_count = base.frame_count();
+    if frame_count == 0 {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(frame_count);
+    for frame_index in 0..frame_count {
+        let bytes = base.as_bytes(frame_index)?;
+        let size = base.size(frame_index);
+        let w = u32::try_from(size.width.0).ok()?;
+        let h = u32::try_from(size.height.0).ok()?;
+        let (out_w, out_h, out_bgra) = apply_4bpp_transform(bytes, w, h, transform)?;
+        let img = RgbaImage::from_raw(out_w, out_h, out_bgra)?;
+        frames.push(ImageFrame::new(img));
+    }
+    Some(Arc::new(RenderImage::new(frames)))
 }
 
 #[cfg(test)]
@@ -384,5 +443,162 @@ mod tests {
         .unwrap();
         assert_eq!(patch.size(0).width.0, 3);
         assert_eq!(patch.size(0).height.0, 2);
+    }
+
+    #[test]
+    fn magnified_bilinear_patch_avoids_shared_atlas_threshold_when_viewport_is_large() {
+        let (w, h) = (800u32, 400u32);
+        let decoded = DecodedImage {
+            source: ImageSource::Clipboard,
+            base_size: (w, h),
+            intrinsic_size: None,
+            has_alpha: false,
+            content: ImageContent::Static(StaticFrame::from_rgb8(
+                w,
+                h,
+                vec![128u8; (w as usize) * (h as usize) * 3],
+            )),
+            format_name: "PNG",
+            mime_type: "image/png".to_string(),
+            file_size: 100,
+            decode_params: DecodeCacheParams::default(),
+        };
+        let (out_decoded, render_img, _) =
+            into_display_ready(decoded, (1920, 1080), 8192).unwrap();
+
+        // 1. Small crop (200x100) magnified into large viewport (1200x600) must get dedicated texture.
+        let small_crop_patch = build_visible_patch_render_image(
+            &out_decoded,
+            &render_img,
+            SourcePatchRect {
+                x: 10,
+                y: 10,
+                width: 200,
+                height: 100,
+            },
+            (1200, 600),
+            ViewTransform::default(),
+            ResampleFilter::Bilinear,
+            8192,
+        )
+        .unwrap();
+        let sw = small_crop_patch.size(0).width.0;
+        let sh = small_crop_patch.size(0).height.0;
+        assert!(sw >= 513 || sh >= 513, "got {sw}x{sh}");
+        assert_eq!(sw, sh * 2, "aspect ratio must stay 2:1, got {sw}x{sh}");
+
+        // 2. Crop already >= 513 (600x300) magnified into (1200x600) stays on 1:1 fast path.
+        let large_crop_patch = build_visible_patch_render_image(
+            &out_decoded,
+            &render_img,
+            SourcePatchRect {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 300,
+            },
+            (1200, 600),
+            ViewTransform::default(),
+            ResampleFilter::Bilinear,
+            8192,
+        )
+        .unwrap();
+        assert_eq!(large_crop_patch.size(0).width.0, 600);
+        assert_eq!(large_crop_patch.size(0).height.0, 300);
+    }
+
+    #[test]
+    fn into_display_ready_uploads_and_transforms_all_animation_frames() {
+        use imgpui_core::animation::{AnimationData, AnimationFrame, LoopCount};
+        use std::time::Duration;
+
+        let f0 = vec![255, 0, 0, 255, 255, 0, 0, 255]; // red
+        let f1 = vec![0, 255, 0, 255, 0, 255, 0, 255]; // green
+        let f2 = vec![0, 0, 255, 255, 0, 0, 255, 255]; // blue
+
+        let decoded = DecodedImage {
+            source: ImageSource::Clipboard,
+            base_size: (2, 1),
+            intrinsic_size: None,
+            has_alpha: true,
+            content: ImageContent::Animated(AnimationData {
+                canvas_size: (2, 1),
+                frames: vec![
+                    AnimationFrame {
+                        image: RgbaFrame {
+                            width: 2,
+                            height: 1,
+                            pixels: Arc::new(f0),
+                        },
+                        delay: Duration::from_millis(50),
+                    },
+                    AnimationFrame {
+                        image: RgbaFrame {
+                            width: 2,
+                            height: 1,
+                            pixels: Arc::new(f1),
+                        },
+                        delay: Duration::from_millis(80),
+                    },
+                    AnimationFrame {
+                        image: RgbaFrame {
+                            width: 2,
+                            height: 1,
+                            pixels: Arc::new(f2),
+                        },
+                        delay: Duration::from_millis(120),
+                    },
+                ],
+                loop_count: LoopCount::Infinite,
+            }),
+            format_name: "GIF",
+            mime_type: "image/gif".to_string(),
+            file_size: 100,
+            decode_params: DecodeCacheParams::default(),
+        };
+
+        let (out_decoded, render_img, byte_len) =
+            into_display_ready(decoded, (1920, 1080), 8192).unwrap();
+        assert_eq!(byte_len, 24);
+        assert_eq!(render_img.frame_count(), 3);
+        assert_eq!(
+            out_decoded.content.animation_delays(),
+            Some(vec![
+                Duration::from_millis(50),
+                Duration::from_millis(80),
+                Duration::from_millis(120),
+            ])
+        );
+        assert!(matches!(
+            out_decoded.content,
+            ImageContent::DisplayOwnedAnimated {
+                canvas_size: (2, 1),
+                loop_count: LoopCount::Infinite,
+                ..
+            }
+        ));
+        assert_eq!(out_decoded.content.estimated_ram_bytes(), 0);
+        // Converted straight-alpha BGRA8 bytes per frame:
+        assert_eq!(&render_img.as_bytes(0).unwrap()[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&render_img.as_bytes(1).unwrap()[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&render_img.as_bytes(2).unwrap()[0..4], &[255, 0, 0, 255]);
+
+        let rotated = transform_render_image(
+            &render_img,
+            ViewTransform {
+                rotation: Rotation::Deg90,
+                mirrored: false,
+                flipped: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rotated.frame_count(), 3);
+        for idx in 0..3 {
+            assert_eq!(rotated.size(idx).width.0, 1);
+            assert_eq!(rotated.size(idx).height.0, 2);
+        }
+        assert_eq!(&rotated.as_bytes(0).unwrap()[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&rotated.as_bytes(1).unwrap()[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&rotated.as_bytes(2).unwrap()[0..4], &[255, 0, 0, 255]);
     }
 }

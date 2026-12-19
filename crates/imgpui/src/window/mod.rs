@@ -1,22 +1,21 @@
 //! `ViewerWindow` + interactive GPUI `ImageCanvas` (`REQ-ARCH-005..008`,
 //! `REQ-VIEW-001..017`, `REQ-WIN-002..016`).
 
-use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    Bounds, Context, Corners, ExternalPaths, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ParentElement, PinchEvent,
-    Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Task, TouchPhase, Window,
-    canvas, div, point, px, rgb, size,
+    Bounds, ContentMask, Context, Corners, ExternalPaths, FocusHandle, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ParentElement,
+    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Task,
+    TouchPhase, Window, canvas, div, point, px, rgb, size,
 };
 use imgpui_core::actions::ActiveSourceKind;
+use imgpui_core::animation::AnimationController;
 use imgpui_core::cache::{CacheKey, CachedImage, DecodeSubscription, LoadCoordinator, WindowId};
 use imgpui_core::config::{PreloadMode, Settings, TargetOs};
 use imgpui_core::decode::{
@@ -29,16 +28,17 @@ use imgpui_core::formatters::{
     TitleBarInput, error_overlay_uses_dark_text, format_titlebar, parse_hex_rgb,
 };
 use imgpui_core::viewport::{
-    DEFAULT_MAX_GPU_UPLOAD_DIM, GesturePhase, RenderPlan, ResampleFilter, ScrollAction,
+    DEFAULT_MAX_GPU_UPLOAD_DIM, GesturePhase, RectF, RenderPlan, ResampleFilter, ScrollAction,
     ScrollInput, ScrollSource, SourcePatchRect, SwipeNavDecision, TouchpadSwipeNavigator,
     ViewTransform, ViewportState, compute_patch_screen_rect, compute_tier1_underlay_box,
     plan_render_with_underlay, route_scroll_input,
 };
 
 use crate::actions::{
-    CloseWindow, CopyFilePath, FirstFile, Flip, LastFile, Mirror, NewWindow, NextFile, Open,
-    OriginalSize, PreviousFile, Quit, RandomFile, ReloadFile, ResetZoom, RotateLeft, RotateRight,
-    ToggleFullscreen, ToggleTitlebar, ZoomIn, ZoomOut,
+    CloseWindow, CopyFilePath, DecreaseSpeed, FirstFile, Flip, IncreaseSpeed, LastFile, Mirror,
+    NewWindow, NextFile, NextFrame, Open, OriginalSize, Pause, PreviousFile, Quit, RandomFile,
+    ReloadFile, ResetSpeed, ResetZoom, RotateLeft, RotateRight, ToggleFullscreen, ToggleTitlebar,
+    ZoomIn, ZoomOut,
 };
 use crate::app::{AppState, open_viewer_window};
 use crate::canvas::upload::{
@@ -91,13 +91,30 @@ struct ActivePatch {
     transform: ViewTransform,
 }
 
+struct CanvasPaintState {
+    render_image: Arc<RenderImage>,
+    active_patch: Option<ActivePatch>,
+    frame_index: usize,
+    has_alpha: bool,
+    eff_scale: f64,
+    image_rect: RectF,
+}
+
+fn patch_covers_visible_rect(patch_bounds: Bounds<Pixels>, visible_image: Bounds<Pixels>) -> bool {
+    const EPS: Pixels = px(0.01);
+    patch_bounds.left() <= visible_image.left() + EPS
+        && patch_bounds.top() <= visible_image.top() + EPS
+        && patch_bounds.right() + EPS >= visible_image.right()
+        && patch_bounds.bottom() + EPS >= visible_image.bottom()
+}
+
 pub struct ViewerWindow {
     window_id: WindowId,
     focus_handle: FocusHandle,
     settings: Settings,
     navigator: FolderNavigator,
     viewport: ViewportState,
-    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    canvas_bounds: Bounds<Pixels>,
     active_decoded: Option<Arc<DecodedImage>>,
     active_base_render_image: Option<Arc<RenderImage>>,
     active_render_image: Option<Arc<RenderImage>>,
@@ -110,6 +127,9 @@ pub struct ViewerWindow {
     preload_task: Option<Task<()>>,
     preload_cancel: Option<Arc<AtomicBool>>,
     transform_task: Option<Task<()>>,
+    animation: Option<AnimationController>,
+    animation_gen: u64,
+    animation_task: Option<Task<()>>,
     active_error: Option<DisplayError>,
     hide_titlebar: bool,
     drag_pan_last_pos: Option<Point<Pixels>>,
@@ -143,7 +163,7 @@ impl ViewerWindow {
             settings,
             navigator: FolderNavigator::default(),
             viewport,
-            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            canvas_bounds: Bounds::default(),
             active_decoded: None,
             active_base_render_image: None,
             active_render_image: None,
@@ -156,6 +176,9 @@ impl ViewerWindow {
             preload_task: None,
             preload_cancel: None,
             transform_task: None,
+            animation: None,
+            animation_gen: 0,
+            animation_task: None,
             active_error: None,
             hide_titlebar,
             drag_pan_last_pos: None,
@@ -181,6 +204,77 @@ impl ViewerWindow {
         if let Some(old) = std::mem::replace(&mut self.active_patch, next) {
             let _ = window.drop_image(old.image);
         }
+    }
+
+    fn invalidate_patch(&mut self, window: &mut Window) {
+        self.patch_gen = self.patch_gen.saturating_add(1);
+        self.patch_task = None;
+        self.replace_patch(None, window);
+    }
+
+    fn stop_animation(&mut self) {
+        self.animation_gen = self.animation_gen.saturating_add(1);
+        self.animation_task = None;
+        self.animation = None;
+    }
+
+    fn start_animation_for_decoded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_animation();
+        let Some(delays) = self
+            .active_decoded
+            .as_ref()
+            .and_then(|d| d.content.animation_delays())
+            .filter(|d| d.len() > 1)
+        else {
+            return;
+        };
+        self.animation = Some(AnimationController::new(delays));
+        self.schedule_animation_tick(window, cx);
+    }
+
+    fn schedule_animation_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.animation_gen = self.animation_gen.saturating_add(1);
+        self.animation_task = None;
+        let Some(mut interval) = self
+            .animation
+            .as_ref()
+            .and_then(AnimationController::effective_interval)
+        else {
+            return;
+        };
+        let anim_gen = self.animation_gen;
+        let load_gen = self.active_load_gen;
+        self.animation_task = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                let next = view
+                    .update_in(cx, |this, _window, cx| {
+                        if this.active_load_gen != load_gen || this.animation_gen != anim_gen {
+                            return None;
+                        }
+                        let anim = this.animation.as_mut()?;
+                        anim.next_frame();
+                        cx.notify();
+                        anim.effective_interval()
+                    })
+                    .ok()
+                    .flatten();
+                match next {
+                    Some(d) => interval = d,
+                    None => break,
+                }
+            }
+        }));
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.toggle_fullscreen();
+        // On Windows, `Window::toggle_fullscreen` applies style/bounds asynchronously on the
+        // foreground executor, so re-notify on the next turn after `is_fullscreen()` flips.
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn current_source_kind(&self) -> ActiveSourceKind {
@@ -280,9 +374,7 @@ impl ViewerWindow {
     ) {
         self.active_load_gen = self.active_load_gen.saturating_add(1);
         let load_gen = self.active_load_gen;
-        self.patch_gen = self.patch_gen.saturating_add(1);
-        self.patch_task = None;
-        self.replace_patch(None, window);
+        self.invalidate_patch(window);
 
         let requested_transform = if preserve_transform {
             self.viewport.transform
@@ -345,6 +437,7 @@ impl ViewerWindow {
                             .load_image((f64::from(w), f64::from(h)), preserve_transform);
                         this.sync_canvas_bounds_into_viewport(window);
                         this.sync_window_title(window);
+                        this.start_animation_for_decoded(window, cx);
                         this.schedule_neighbor_preload(window, cx);
                         this.schedule_patch_refresh(0, window, cx);
                         cx.notify();
@@ -352,6 +445,7 @@ impl ViewerWindow {
                     LoadOutcome::EmptyDir { navigator } => {
                         this.navigator = navigator;
                         this.cancel_neighbor_preload();
+                        this.stop_animation();
                         this.active_subscription = None;
                         this.active_base_render_image = None;
                         this.replace_render_image(None, window);
@@ -364,6 +458,7 @@ impl ViewerWindow {
                     LoadOutcome::Failed { navigator, error } => {
                         this.navigator = navigator;
                         this.cancel_neighbor_preload();
+                        this.stop_animation();
                         this.active_subscription = None;
                         this.active_base_render_image = None;
                         this.replace_render_image(None, window);
@@ -514,6 +609,10 @@ impl ViewerWindow {
             self.replace_patch(None, window);
             return;
         };
+        if decoded.content.is_animated() {
+            self.invalidate_patch(window);
+            return;
+        }
         let Some(base_render_image) = self.active_base_render_image.clone() else {
             self.patch_task = None;
             self.replace_patch(None, window);
@@ -555,9 +654,7 @@ impl ViewerWindow {
                 )
             }
             RenderPlan::BaseOnly { .. } | RenderPlan::FullFrameRescale { .. } => {
-                self.patch_gen = self.patch_gen.saturating_add(1);
-                self.patch_task = None;
-                self.replace_patch(None, window);
+                self.invalidate_patch(window);
                 return;
             }
         };
@@ -615,9 +712,7 @@ impl ViewerWindow {
         let Some(base) = self.active_base_render_image.clone() else {
             return;
         };
-        self.patch_gen = self.patch_gen.saturating_add(1);
-        self.patch_task = None;
-        self.replace_patch(None, window);
+        self.invalidate_patch(window);
 
         let load_gen = self.active_load_gen;
         let transform = self.viewport.transform;
@@ -650,7 +745,7 @@ impl ViewerWindow {
     }
 
     fn sync_canvas_bounds_into_viewport(&mut self, window: &Window) -> bool {
-        let bounds = self.canvas_bounds.get();
+        let bounds = self.canvas_bounds;
         let vw = f64::from(bounds.size.width / px(1.0));
         let vh = f64::from(bounds.size.height / px(1.0));
         let dpr = f64::from(window.scale_factor()).max(0.25);
@@ -668,7 +763,7 @@ impl ViewerWindow {
     }
 
     fn canvas_local_cursor(&self, window_pos: Point<Pixels>) -> Option<(f64, f64)> {
-        let bounds = self.canvas_bounds.get();
+        let bounds = self.canvas_bounds;
         if bounds.size.width <= px(1.0) || bounds.size.height <= px(1.0) {
             return None;
         }
@@ -701,6 +796,9 @@ impl ViewerWindow {
         if phase == GesturePhase::Ended {
             self.swipe_nav
                 .on_scroll(GesturePhase::Ended, 0.0, 0.0, can_pan_x, now_ms);
+            if self.patch_task.is_some() && self.active_decoded.is_some() {
+                self.schedule_patch_refresh(0, window, cx);
+            }
             return;
         }
 
@@ -767,6 +865,7 @@ impl ViewerWindow {
                     let cursor = self.canvas_local_cursor(event.position);
                     self.viewport
                         .zoom_by(factor, cursor, self.settings.image.cursor_zoom);
+                    self.invalidate_patch(window);
                     self.schedule_patch_refresh(50, window, cx);
                     cx.notify();
                 }
@@ -803,35 +902,36 @@ impl ViewerWindow {
         if self.active_decoded.is_none() {
             return;
         }
-        let factor = (1.0 + f64::from(event.delta)).max(0.01);
-        let cursor = self.canvas_local_cursor(event.position);
-        self.viewport
-            .zoom_by(factor, cursor, self.settings.image.cursor_zoom);
-        self.schedule_patch_refresh(50, window, cx);
-        cx.notify();
+        if event.phase == TouchPhase::Started && event.delta.abs() < 1e-6 {
+            return;
+        }
+        if event.delta.abs() >= 1e-6 {
+            let factor = (1.0 + f64::from(event.delta)).max(0.01);
+            let cursor = self.canvas_local_cursor(event.position);
+            self.viewport
+                .zoom_by(factor, cursor, self.settings.image.cursor_zoom);
+            self.invalidate_patch(window);
+            let debounce_ms = if event.phase == TouchPhase::Ended {
+                0
+            } else {
+                50
+            };
+            self.schedule_patch_refresh(debounce_ms, window, cx);
+            cx.notify();
+        } else if event.phase == TouchPhase::Ended
+            && (self.patch_task.is_some() || self.active_patch.is_none())
+        {
+            self.schedule_patch_refresh(0, window, cx);
+        }
     }
 }
 
 impl Render for ViewerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.sync_canvas_bounds_into_viewport(window) {
-            self.schedule_patch_refresh(50, window, cx);
-        }
-
         let title_text = self.formatted_title();
         let bg_color = self.canvas_background_color(cx);
         let show_titlebar = !self.hide_titlebar && !window.is_fullscreen();
-
-        let render_image = self.active_render_image.clone();
-        let active_patch = self
-            .active_patch
-            .as_ref()
-            .filter(|p| p.transform == self.viewport.transform)
-            .cloned();
-        let eff_scale = self.viewport.effective_scale();
-        let image_rect = self.viewport.screen_rect();
-        let canvas_bounds_cell = Rc::clone(&self.canvas_bounds);
-        let has_image = self.active_decoded.is_some();
+        let entity = cx.entity();
 
         let error_overlay = self.active_error.as_ref().map(|err| {
             let text = i18n::format_open_failed(&err.file_name, &err.reason, err.code);
@@ -844,32 +944,63 @@ impl Render for ViewerWindow {
         });
 
         let canvas_element = canvas(
-            move |bounds, window, _cx| {
-                if canvas_bounds_cell.get() != bounds {
-                    canvas_bounds_cell.set(bounds);
-                    window.refresh();
-                }
-                bounds
+            move |bounds, window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.canvas_bounds = bounds;
+                    if this.sync_canvas_bounds_into_viewport(window) {
+                        this.invalidate_patch(window);
+                        this.schedule_patch_refresh(50, window, cx);
+                    }
+                    let decoded = this.active_decoded.as_ref()?;
+                    let render_image = this.active_render_image.clone()?;
+                    let active_patch = this
+                        .active_patch
+                        .as_ref()
+                        .filter(|p| p.transform == this.viewport.transform)
+                        .cloned();
+                    let frame_index = this
+                        .animation
+                        .as_ref()
+                        .map(AnimationController::current_frame)
+                        .unwrap_or(0)
+                        .min(render_image.frame_count().saturating_sub(1));
+                    Some(CanvasPaintState {
+                        render_image,
+                        active_patch,
+                        frame_index,
+                        has_alpha: decoded.has_alpha,
+                        eff_scale: this.viewport.effective_scale(),
+                        image_rect: this.viewport.screen_rect(),
+                    })
+                })
             },
-            move |bounds, _prepaint, window, _cx| {
-                if !has_image {
-                    return;
-                }
-                let Some(img) = render_image else {
+            move |bounds, prepaint, window, _cx| {
+                let Some(state) = prepaint else {
                     return;
                 };
                 let image_bounds = Bounds::new(
                     point(
-                        bounds.origin.x + px(image_rect.x as f32),
-                        bounds.origin.y + px(image_rect.y as f32),
+                        bounds.origin.x + px(state.image_rect.x as f32),
+                        bounds.origin.y + px(state.image_rect.y as f32),
                     ),
-                    size(px(image_rect.width as f32), px(image_rect.height as f32)),
+                    size(
+                        px(state.image_rect.width as f32),
+                        px(state.image_rect.height as f32),
+                    ),
                 );
-                let _ = window.paint_image(bounds, image_bounds, Corners::default(), img, 0, false);
+                let visible_image = bounds.intersect(&image_bounds);
+                if visible_image.size.width <= Pixels::ZERO
+                    || visible_image.size.height <= Pixels::ZERO
+                {
+                    return;
+                }
 
-                if let Some(patch) = active_patch {
-                    let patch_rect =
-                        compute_patch_screen_rect(image_rect, eff_scale, patch.source_patch);
+                let patch_draw = state.active_patch.and_then(|patch| {
+                    let patch_rect = compute_patch_screen_rect(
+                        state.image_rect,
+                        state.eff_scale,
+                        patch.source_patch,
+                    );
                     let patch_bounds = Bounds::new(
                         point(
                             bounds.origin.x + px(patch_rect.x as f32),
@@ -877,15 +1008,57 @@ impl Render for ViewerWindow {
                         ),
                         size(px(patch_rect.width as f32), px(patch_rect.height as f32)),
                     );
-                    let _ = window.paint_image(
-                        bounds,
-                        patch_bounds,
-                        Corners::default(),
-                        patch.image,
-                        0,
-                        false,
-                    );
-                }
+                    let visible_patch = bounds.intersect(&patch_bounds);
+                    (visible_patch.size.width > Pixels::ZERO
+                        && visible_patch.size.height > Pixels::ZERO)
+                        .then(|| {
+                            let covers = patch_covers_visible_rect(patch_bounds, visible_image);
+                            (patch.image, patch_bounds, covers)
+                        })
+                });
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    match patch_draw {
+                        Some((patch_img, patch_bounds, true)) => {
+                            let _ = window.paint_image(
+                                patch_bounds,
+                                patch_bounds,
+                                Corners::default(),
+                                patch_img,
+                                0,
+                                false,
+                            );
+                        }
+                        Some((patch_img, patch_bounds, false)) if !state.has_alpha => {
+                            let _ = window.paint_image(
+                                image_bounds,
+                                image_bounds,
+                                Corners::default(),
+                                state.render_image,
+                                state.frame_index,
+                                false,
+                            );
+                            let _ = window.paint_image(
+                                patch_bounds,
+                                patch_bounds,
+                                Corners::default(),
+                                patch_img,
+                                0,
+                                false,
+                            );
+                        }
+                        _ => {
+                            let _ = window.paint_image(
+                                image_bounds,
+                                image_bounds,
+                                Corners::default(),
+                                state.render_image,
+                                state.frame_index,
+                                false,
+                            );
+                        }
+                    }
+                });
             },
         )
         .size_full();
@@ -907,8 +1080,7 @@ impl Render for ViewerWindow {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     if event.click_count == 2 {
-                        window.toggle_fullscreen();
-                        cx.notify();
+                        this.toggle_fullscreen(window, cx);
                     } else if event.modifiers.control
                         && this.settings.window.ctrl_drag_window
                         && !window.is_fullscreen()
@@ -944,6 +1116,7 @@ impl Render for ViewerWindow {
                 cx.listener(|this, _, window, cx| {
                     if this.active_decoded.is_some() {
                         this.viewport.reset_zoom();
+                        this.invalidate_patch(window);
                         this.schedule_patch_refresh(0, window, cx);
                         cx.notify();
                     }
@@ -1023,6 +1196,7 @@ impl Render for ViewerWindow {
                 if this.active_decoded.is_some() {
                     this.viewport
                         .zoom_step(true, this.settings.image.scale_factor, None, false);
+                    this.invalidate_patch(window);
                     this.schedule_patch_refresh(0, window, cx);
                     cx.notify();
                 }
@@ -1031,6 +1205,7 @@ impl Render for ViewerWindow {
                 if this.active_decoded.is_some() {
                     this.viewport
                         .zoom_step(false, this.settings.image.scale_factor, None, false);
+                    this.invalidate_patch(window);
                     this.schedule_patch_refresh(0, window, cx);
                     cx.notify();
                 }
@@ -1038,6 +1213,7 @@ impl Render for ViewerWindow {
             .on_action(cx.listener(|this, _: &ResetZoom, window, cx| {
                 if this.active_decoded.is_some() {
                     this.viewport.reset_zoom();
+                    this.invalidate_patch(window);
                     this.schedule_patch_refresh(0, window, cx);
                     cx.notify();
                 }
@@ -1045,6 +1221,7 @@ impl Render for ViewerWindow {
             .on_action(cx.listener(|this, _: &OriginalSize, window, cx| {
                 if this.active_decoded.is_some() {
                     this.viewport.toggle_original_size();
+                    this.invalidate_patch(window);
                     this.schedule_patch_refresh(0, window, cx);
                     cx.notify();
                 }
@@ -1077,13 +1254,48 @@ impl Render for ViewerWindow {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &Pause, window, cx| {
+                if let Some(anim) = this.animation.as_mut() {
+                    anim.toggle_pause();
+                    this.schedule_animation_tick(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextFrame, window, cx| {
+                if let Some(anim) = this.animation.as_mut() {
+                    anim.set_paused(true);
+                    anim.next_frame();
+                    this.schedule_animation_tick(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DecreaseSpeed, window, cx| {
+                if let Some(anim) = this.animation.as_mut() {
+                    anim.decrease_speed();
+                    this.schedule_animation_tick(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResetSpeed, window, cx| {
+                if let Some(anim) = this.animation.as_mut() {
+                    anim.reset_speed();
+                    this.schedule_animation_tick(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &IncreaseSpeed, window, cx| {
+                if let Some(anim) = this.animation.as_mut() {
+                    anim.increase_speed();
+                    this.schedule_animation_tick(window, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleTitlebar, _, cx| {
                 this.hide_titlebar = !this.hide_titlebar;
                 cx.notify();
             }))
-            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, cx| {
-                window.toggle_fullscreen();
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
+                this.toggle_fullscreen(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyFilePath, _, cx| {
                 if let Some(path) = this
@@ -1369,4 +1581,29 @@ fn epoch_millis_u64() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_covers_visible_rect_checks_exact_tolerance_and_partial_pan() {
+        let visible = Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(200.0)));
+
+        // Full exact coverage.
+        assert!(patch_covers_visible_rect(visible, visible));
+
+        // Slight overshoot around edges.
+        let larger = Bounds::new(point(px(9.0), px(19.0)), size(px(302.0), px(202.0)));
+        assert!(patch_covers_visible_rect(larger, visible));
+
+        // Within f32 rounding tolerance (1e-3 <= 0.01).
+        let almost = Bounds::new(point(px(10.001), px(20.001)), size(px(299.998), px(199.998)));
+        assert!(patch_covers_visible_rect(almost, visible));
+
+        // Partial coverage after panning past patch edge.
+        let panned = Bounds::new(point(px(15.0), px(20.0)), size(px(300.0), px(200.0)));
+        assert!(!patch_covers_visible_rect(panned, visible));
+    }
 }

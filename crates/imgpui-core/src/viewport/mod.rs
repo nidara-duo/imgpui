@@ -420,6 +420,9 @@ pub enum ScrollAction {
     NoOp,
 }
 
+/// Pixel scroll distance equivalent to one discrete wheel step when zooming with a touchpad.
+const TOUCHPAD_ZOOM_PIXELS_PER_STEP: f64 = 80.0;
+
 /// Routes mouse wheel / touchpad swipe / pinch per `REQ-VIEW-009` (Win11 Precision Touchpad fix).
 ///
 /// Invariant: `TouchpadPinch` and `Ctrl + scroll` ALWAYS zoom — never invert to pan.
@@ -449,7 +452,12 @@ pub fn route_scroll_input(input: ScrollInput, settings: &ImageSettings) -> Scrol
                 ScrollSource::TouchpadPinch | ScrollSource::TouchpadSwipe
             );
         let mag = if use_fractional {
-            step_ratio * input.delta_y.abs()
+            let normalized_delta = if input.source == ScrollSource::TouchpadSwipe {
+                input.delta_y.abs() / TOUCHPAD_ZOOM_PIXELS_PER_STEP
+            } else {
+                input.delta_y.abs()
+            };
+            step_ratio * normalized_delta
         } else {
             step_ratio
         };
@@ -1595,6 +1603,71 @@ mod tests {
             ),
             ScrollAction::Zoom { factor } if (factor - 1.25).abs() < 1e-9
         ));
+    }
+
+    #[test]
+    fn touchpad_pixel_scroll_zoom_is_normalized_without_affecting_pan() {
+        let auto = ImageSettings {
+            scroll_behavior: ScrollBehavior::Auto,
+            ..Default::default()
+        };
+        let zoom_mode = ImageSettings {
+            scroll_behavior: ScrollBehavior::Zoom,
+            ..Default::default()
+        };
+
+        // Ctrl + touchpad pixel scroll (`delta_y = 16 px`): 16 / 80 * 0.25 = 0.05 -> 1.05x.
+        let ctrl_zoom_in = route_scroll_input(
+            ScrollInput {
+                source: ScrollSource::TouchpadSwipe,
+                delta_x: 0.0,
+                delta_y: 16.0,
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+            &auto,
+        );
+        match ctrl_zoom_in {
+            ScrollAction::Zoom { factor } => approx_eq(factor, 1.05, 1e-9),
+            other => panic!("expected Zoom, got {other:?}"),
+        }
+
+        // ScrollBehavior::Zoom with negative pixel delta (`delta_y = -16 px`) -> 1 / 1.05x.
+        let mode_zoom_out = route_scroll_input(
+            ScrollInput {
+                source: ScrollSource::TouchpadSwipe,
+                delta_x: 0.0,
+                delta_y: -16.0,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            &zoom_mode,
+        );
+        match mode_zoom_out {
+            ScrollAction::Zoom { factor } => approx_eq(factor, 1.0 / 1.05, 1e-9),
+            other => panic!("expected Zoom, got {other:?}"),
+        }
+
+        // Pan path remains unscaled pixel deltas.
+        assert_eq!(
+            route_scroll_input(
+                ScrollInput {
+                    source: ScrollSource::TouchpadSwipe,
+                    delta_x: 12.0,
+                    delta_y: -16.0,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                &auto,
+            ),
+            ScrollAction::Pan {
+                dx: 12.0,
+                dy: -16.0,
+            }
+        );
     }
 
     #[test]

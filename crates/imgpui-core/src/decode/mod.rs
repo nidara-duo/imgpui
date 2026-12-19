@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -233,6 +233,14 @@ pub enum ImageContent {
         height: u32,
     },
     Animated(AnimationData),
+    /// Animated frame ownership moved into the multi-frame frontend `RenderImage`
+    /// (`REQ-CORE-009`, `REQ-CORE-011..014`, `REQ-CORE-018`); CPU RAM is accounted
+    /// exclusively via `CachedImage::display_ready_bytes`.
+    DisplayOwnedAnimated {
+        canvas_size: (u32, u32),
+        frame_delays: Vec<Duration>,
+        loop_count: LoopCount,
+    },
     StreamingAnimated(StreamingAnimMeta),
 }
 
@@ -245,10 +253,18 @@ impl ImageContent {
         !matches!(self, Self::StreamingAnimated(_))
     }
 
+    pub fn animation_delays(&self) -> Option<Vec<Duration>> {
+        match self {
+            Self::Animated(anim) => Some(anim.frames.iter().map(|f| f.delay).collect()),
+            Self::DisplayOwnedAnimated { frame_delays, .. } => Some(frame_delays.clone()),
+            _ => None,
+        }
+    }
+
     pub fn estimated_ram_bytes(&self) -> usize {
         match self {
             Self::Static(frame) => frame.byte_len().max(1024),
-            Self::DisplayOwned { .. } => 0,
+            Self::DisplayOwned { .. } | Self::DisplayOwnedAnimated { .. } => 0,
             Self::Animated(anim) => anim.total_ram_bytes().max(1024),
             Self::StreamingAnimated(_) => usize::MAX,
         }
@@ -922,7 +938,6 @@ fn collect_animated_frames<'a>(
     mime_type: &'static str,
     opts: &DecodeOptions,
 ) -> Result<DecodedImage, DecodeError> {
-    let (cw, ch) = canvas_size;
     let mut frames = Vec::new();
     let mut total_bytes: usize = 0;
 
@@ -964,8 +979,8 @@ fn collect_animated_frames<'a>(
 
         frames.push(AnimationFrame {
             image: RgbaFrame {
-                width: fw.max(cw).min(cw),
-                height: fh.max(ch).min(ch),
+                width: fw,
+                height: fh,
                 pixels: Arc::new(raw),
             },
             delay,
@@ -1192,6 +1207,158 @@ fn maybe_gunzip_svg(bytes: &[u8]) -> Result<Cow<'_, [u8]>, DecodeError> {
     }
 }
 
+fn ensure_generic_family(
+    db: &mut usvg::fontdb::Database,
+    generic: usvg::fontdb::Family<'static>,
+    candidates: &[&str],
+    setter: impl FnOnce(&mut usvg::fontdb::Database, String),
+) {
+    let exists = db
+        .query(&usvg::fontdb::Query {
+            families: &[generic],
+            ..usvg::fontdb::Query::default()
+        })
+        .is_some();
+    if exists {
+        return;
+    }
+
+    for &candidate in candidates {
+        let found = db
+            .query(&usvg::fontdb::Query {
+                families: &[usvg::fontdb::Family::Name(candidate)],
+                ..usvg::fontdb::Query::default()
+            })
+            .is_some();
+        if found {
+            setter(db, candidate.to_string());
+            return;
+        }
+    }
+
+    let first_family = db
+        .faces()
+        .next()
+        .and_then(|face| face.families.first())
+        .map(|(name, _)| name.clone());
+    if let Some(first_family) = first_family {
+        setter(db, first_family);
+    }
+}
+
+fn system_svg_fontdb() -> Arc<usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTDB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        ensure_generic_family(
+            &mut db,
+            usvg::fontdb::Family::SansSerif,
+            &[
+                "Arial",
+                "Segoe UI",
+                "DejaVu Sans",
+                "Liberation Sans",
+                "Noto Sans",
+                "Ubuntu",
+                "Helvetica",
+                "Cantarell",
+            ],
+            |db, name| db.set_sans_serif_family(name),
+        );
+        ensure_generic_family(
+            &mut db,
+            usvg::fontdb::Family::Serif,
+            &[
+                "Times New Roman",
+                "DejaVu Serif",
+                "Liberation Serif",
+                "Noto Serif",
+                "Georgia",
+            ],
+            |db, name| db.set_serif_family(name),
+        );
+        ensure_generic_family(
+            &mut db,
+            usvg::fontdb::Family::Monospace,
+            &[
+                "Courier New",
+                "Consolas",
+                "DejaVu Sans Mono",
+                "Liberation Mono",
+                "Noto Sans Mono",
+                "Cascadia Mono",
+            ],
+            |db, name| db.set_monospace_family(name),
+        );
+        Arc::new(db)
+    }))
+}
+
+fn svg_font_resolver() -> usvg::FontResolver<'static> {
+    usvg::FontResolver {
+        select_font: Box::new(|font, fontdb| {
+            let mut name_list: Vec<usvg::fontdb::Family<'_>> = Vec::new();
+            for family in font.families() {
+                match family {
+                    usvg::FontFamily::Serif => name_list.push(usvg::fontdb::Family::Serif),
+                    usvg::FontFamily::SansSerif => name_list.push(usvg::fontdb::Family::SansSerif),
+                    usvg::FontFamily::Cursive => name_list.push(usvg::fontdb::Family::Cursive),
+                    usvg::FontFamily::Fantasy => name_list.push(usvg::fontdb::Family::Fantasy),
+                    usvg::FontFamily::Monospace => name_list.push(usvg::fontdb::Family::Monospace),
+                    usvg::FontFamily::Named(s) => match s.to_ascii_lowercase().as_str() {
+                        "system-ui"
+                        | "-apple-system"
+                        | "blinkmacsystemfont"
+                        | "ui-sans-serif"
+                        | "ui-rounded" => {
+                            #[cfg(target_os = "windows")]
+                            name_list.push(usvg::fontdb::Family::Name("Segoe UI"));
+                            name_list.push(usvg::fontdb::Family::SansSerif);
+                        }
+                        "ui-serif" => name_list.push(usvg::fontdb::Family::Serif),
+                        "ui-monospace" => name_list.push(usvg::fontdb::Family::Monospace),
+                        _ => name_list.push(usvg::fontdb::Family::Name(s.as_str())),
+                    },
+                }
+            }
+
+            name_list.push(usvg::fontdb::Family::SansSerif);
+            name_list.push(usvg::fontdb::Family::Serif);
+
+            let stretch = match font.stretch() {
+                usvg::FontStretch::UltraCondensed => usvg::fontdb::Stretch::UltraCondensed,
+                usvg::FontStretch::ExtraCondensed => usvg::fontdb::Stretch::ExtraCondensed,
+                usvg::FontStretch::Condensed => usvg::fontdb::Stretch::Condensed,
+                usvg::FontStretch::SemiCondensed => usvg::fontdb::Stretch::SemiCondensed,
+                usvg::FontStretch::Normal => usvg::fontdb::Stretch::Normal,
+                usvg::FontStretch::SemiExpanded => usvg::fontdb::Stretch::SemiExpanded,
+                usvg::FontStretch::Expanded => usvg::fontdb::Stretch::Expanded,
+                usvg::FontStretch::ExtraExpanded => usvg::fontdb::Stretch::ExtraExpanded,
+                usvg::FontStretch::UltraExpanded => usvg::fontdb::Stretch::UltraExpanded,
+            };
+
+            let style = match font.style() {
+                usvg::FontStyle::Normal => usvg::fontdb::Style::Normal,
+                usvg::FontStyle::Italic => usvg::fontdb::Style::Italic,
+                usvg::FontStyle::Oblique => usvg::fontdb::Style::Oblique,
+            };
+
+            let query = usvg::fontdb::Query {
+                families: &name_list,
+                weight: usvg::fontdb::Weight(font.weight()),
+                stretch,
+                style,
+            };
+
+            fontdb
+                .query(&query)
+                .or_else(|| fontdb.faces().next().map(|face| face.id))
+        }),
+        select_fallback: usvg::FontResolver::default_fallback_selector(),
+    }
+}
+
 fn decode_svg_or_svgz(
     bytes: &[u8],
     source: ImageSource,
@@ -1199,10 +1366,17 @@ fn decode_svg_or_svgz(
     opts: &DecodeOptions,
 ) -> Result<DecodedImage, DecodeError> {
     let xml = maybe_gunzip_svg(bytes)?;
-    let tree = usvg::Tree::from_data(&xml, &usvg::Options::default()).map_err(|e| {
-        DecodeError::Corrupt {
-            detail: e.to_string(),
-        }
+    let usvg_opts = usvg::Options {
+        resources_dir: source
+            .local_path()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf),
+        fontdb: system_svg_fontdb(),
+        font_resolver: svg_font_resolver(),
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(&xml, &usvg_opts).map_err(|e| DecodeError::Corrupt {
+        detail: e.to_string(),
     })?;
 
     let sz = tree.size();
@@ -1825,5 +1999,65 @@ mod tests {
         });
         let cached = crate::cache::CachedImage::with_display_ready(decoded, (), 100 * 100 * 4);
         assert_eq!(cached.total_cost_bytes(), 40_000);
+    }
+
+    #[test]
+    fn svg_with_text_rasterizes_non_background_glyph_pixels() {
+        let svg_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80" viewBox="0 0 320 80">
+            <rect width="320" height="80" fill="#ffffff"/>
+            <text x="16" y="52" font-family="system-ui, sans-serif" font-size="28" fill="#000000">Hello Привет</text>
+        </svg>"##.as_bytes();
+        let decoded = decode_bytes(
+            svg_xml,
+            ImageSource::Clipboard,
+            None,
+            &DecodeOptions {
+                svg_target_dim: 320,
+                ..DecodeOptions::default()
+            },
+        )
+        .expect("SVG with text should decode");
+
+        let ImageContent::Static(frame) = decoded.content else {
+            panic!("expected Static SVG frame");
+        };
+        let has_dark_glyph_px = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128 && px[3] > 0);
+        assert!(
+            has_dark_glyph_px,
+            "expected rasterized dark glyph pixels in SVG output"
+        );
+    }
+
+    #[test]
+    fn display_owned_animated_reports_delays_and_avoids_double_counting() {
+        let delays = vec![Duration::from_millis(50), Duration::from_millis(120)];
+        let content = ImageContent::DisplayOwnedAnimated {
+            canvas_size: (32, 32),
+            frame_delays: delays.clone(),
+            loop_count: LoopCount::Infinite,
+        };
+        assert!(content.is_animated());
+        assert!(content.is_cacheable());
+        assert_eq!(content.estimated_ram_bytes(), 0);
+        assert_eq!(content.animation_delays(), Some(delays));
+
+        let decoded = Arc::new(DecodedImage {
+            source: ImageSource::Clipboard,
+            base_size: (32, 32),
+            intrinsic_size: None,
+            has_alpha: true,
+            content,
+            format_name: "GIF",
+            mime_type: "image/gif".to_string(),
+            file_size: 256,
+            decode_params: DecodeCacheParams::default(),
+        });
+        let cached = crate::cache::CachedImage::with_display_ready(decoded, (), 8192);
+        assert_eq!(cached.total_cost_bytes(), 8192);
     }
 }
