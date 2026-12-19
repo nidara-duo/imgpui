@@ -1017,46 +1017,44 @@ impl Render for ViewerWindow {
                         })
                 });
 
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    match patch_draw {
-                        Some((patch_img, patch_bounds, true)) => {
-                            let _ = window.paint_image(
-                                patch_bounds,
-                                patch_bounds,
-                                Corners::default(),
-                                patch_img,
-                                0,
-                                false,
-                            );
-                        }
-                        Some((patch_img, patch_bounds, false)) if !state.has_alpha => {
-                            let _ = window.paint_image(
-                                image_bounds,
-                                image_bounds,
-                                Corners::default(),
-                                state.render_image,
-                                state.frame_index,
-                                false,
-                            );
-                            let _ = window.paint_image(
-                                patch_bounds,
-                                patch_bounds,
-                                Corners::default(),
-                                patch_img,
-                                0,
-                                false,
-                            );
-                        }
-                        _ => {
-                            let _ = window.paint_image(
-                                image_bounds,
-                                image_bounds,
-                                Corners::default(),
-                                state.render_image,
-                                state.frame_index,
-                                false,
-                            );
-                        }
+                window.with_content_mask(Some(ContentMask { bounds }), |window| match patch_draw {
+                    Some((patch_img, patch_bounds, true)) => {
+                        let _ = window.paint_image(
+                            patch_bounds,
+                            patch_bounds,
+                            Corners::default(),
+                            patch_img,
+                            0,
+                            false,
+                        );
+                    }
+                    Some((patch_img, patch_bounds, false)) if !state.has_alpha => {
+                        let _ = window.paint_image(
+                            image_bounds,
+                            image_bounds,
+                            Corners::default(),
+                            state.render_image,
+                            state.frame_index,
+                            false,
+                        );
+                        let _ = window.paint_image(
+                            patch_bounds,
+                            patch_bounds,
+                            Corners::default(),
+                            patch_img,
+                            0,
+                            false,
+                        );
+                    }
+                    _ => {
+                        let _ = window.paint_image(
+                            image_bounds,
+                            image_bounds,
+                            Corners::default(),
+                            state.render_image,
+                            state.frame_index,
+                            false,
+                        );
                     }
                 });
             },
@@ -1599,7 +1597,10 @@ mod tests {
         assert!(patch_covers_visible_rect(larger, visible));
 
         // Within f32 rounding tolerance (1e-3 <= 0.01).
-        let almost = Bounds::new(point(px(10.001), px(20.001)), size(px(299.998), px(199.998)));
+        let almost = Bounds::new(
+            point(px(10.001), px(20.001)),
+            size(px(299.998), px(199.998)),
+        );
         assert!(patch_covers_visible_rect(almost, visible));
 
         // Partial coverage after panning past patch edge.

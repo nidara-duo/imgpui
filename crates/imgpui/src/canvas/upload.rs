@@ -163,11 +163,12 @@ pub fn into_display_ready(
             let mut pixels = Arc::try_unwrap(capped.pixels).unwrap_or_else(|arc| (*arc).clone());
             rgba8_to_bgra8_in_place(&mut pixels);
             total_bytes = total_bytes.saturating_add(pixels.len());
-            let img = RgbaImage::from_raw(capped.width, capped.height, pixels).ok_or_else(|| {
-                DecodeError::Corrupt {
-                    detail: "invalid BGRA buffer dimensions for RenderImage".to_string(),
-                }
-            })?;
+            let img =
+                RgbaImage::from_raw(capped.width, capped.height, pixels).ok_or_else(|| {
+                    DecodeError::Corrupt {
+                        detail: "invalid BGRA buffer dimensions for RenderImage".to_string(),
+                    }
+                })?;
             render_frames.push(ImageFrame::new(img));
         }
 
@@ -176,7 +177,11 @@ pub fn into_display_ready(
             frame_delays,
             loop_count: anim.loop_count,
         };
-        return Ok((decoded, Arc::new(RenderImage::new(render_frames)), total_bytes));
+        return Ok((
+            decoded,
+            Arc::new(RenderImage::new(render_frames)),
+            total_bytes,
+        ));
     }
 
     match &decoded.content {
@@ -463,8 +468,7 @@ mod tests {
             file_size: 100,
             decode_params: DecodeCacheParams::default(),
         };
-        let (out_decoded, render_img, _) =
-            into_display_ready(decoded, (1920, 1080), 8192).unwrap();
+        let (out_decoded, render_img, _) = into_display_ready(decoded, (1920, 1080), 8192).unwrap();
 
         // 1. Small crop (200x100) magnified into large viewport (1200x600) must get dedicated texture.
         let small_crop_patch = build_visible_patch_render_image(

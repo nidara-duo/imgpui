@@ -1307,10 +1307,7 @@ fn svg_font_resolver() -> usvg::FontResolver<'static> {
                     usvg::FontFamily::Fantasy => name_list.push(usvg::fontdb::Family::Fantasy),
                     usvg::FontFamily::Monospace => name_list.push(usvg::fontdb::Family::Monospace),
                     usvg::FontFamily::Named(s) => match s.to_ascii_lowercase().as_str() {
-                        "system-ui"
-                        | "-apple-system"
-                        | "blinkmacsystemfont"
-                        | "ui-sans-serif"
+                        "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif"
                         | "ui-rounded" => {
                             #[cfg(target_os = "windows")]
                             name_list.push(usvg::fontdb::Family::Name("Segoe UI"));
